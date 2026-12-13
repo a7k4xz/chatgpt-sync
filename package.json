@@ -1,0 +1,14 @@
+{
+  "name": "chatgpt-sync",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@highlightjs/cdn-assets": "11.13.0",
+    "dompurify": "3.5.1",
+    "katex": "0.19.1",
+    "marked": "18.4.0"
+  }
+}

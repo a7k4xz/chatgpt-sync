@@ -1,0 +1,14 @@
+.vscode/
+/.env
+/.env.*
+/.chatgpt-sync/
+/.config/
+/.viewer/
+/.meta/
+/chatgpt-archive*/
+/dump/
+/selected/
+/urls.txt
+/index.html
+standalone.html
+/node_modules/
