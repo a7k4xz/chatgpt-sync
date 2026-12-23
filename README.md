@@ -75,7 +75,17 @@ Sync has built-in proxy support on Node 24.14+ in the 24.x line and on Node 26. 
 
 ## Work with the archive
 
-Add one chat URL per line to `urls.txt`, such as `https://chatgpt.com/c/00000000-0000-4000-8000-000000000001`. Listed chats live under `selected/` and other chats under `dump/`. Run `chatgpt-sync reconcile` to apply changes offline. If you installed the watcher, editing the list also starts a sync that applies local moves before contacting ChatGPT.
+Add one chat URL or conversation ID per line to `urls.txt`, or paste a Firefox Sidebery Markdown tab tree into the file with its indentation intact.
+
+```markdown
+- [Research](moz-extension://example/sidebery/group.html)
+  - [Reading notes](https://chatgpt.com/c/00000000-0000-4000-8000-000000000001)
+    - [Follow-up](https://chatgpt.com/c/00000000-0000-4000-8000-000000000002)
+```
+
+Sidebery groups and ChatGPT tabs with children provide folder names under `selected/`. Other tabs are ignored. The first occurrence of a conversation determines its folder, and each conversation has a single archive copy. Unlisted chats live under `dump/`. The offline viewer shows folder paths and lets you filter by folder, including its subfolders.
+
+Run `chatgpt-sync reconcile` to apply folder changes to existing chats offline. If you installed the watcher, editing the list also starts a sync that applies local moves before contacting ChatGPT.
 
 | Command | What it does |
 |---|---|

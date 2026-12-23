@@ -73,8 +73,6 @@ function archivePath(value) {
 const BASE = 'https://chatgpt.com';
 const API_BASE = (process.env.CHATGPT_BASE || BASE).replace(/\/$/, '');
 const ROOT = archivePath(process.env.CHATGPT_ARCHIVE_DIR || path.join(HOME, 'chatgpt-archive'));
-const DUMP = path.join(ROOT, 'dump');
-const SEL = path.join(ROOT, 'selected');
 const META = path.join(ROOT, '.meta');
 const VIEWER = path.join(ROOT, '.viewer');
 const URLS = path.join(ROOT, 'urls.txt');
@@ -302,8 +300,7 @@ function scheduleNextVerify(index) {
   return nowSec() + interval * (0.25 + Math.random() * 0.75);
 }
 
-function readLocalConversation(state, id) {
-  const rel = locate(state, id);
+function readLocalConversation(state, id, rel = locate(state, id)) {
   if (!rel) return null;
   try {
     const conv = JSON.parse(fs.readFileSync(path.join(ROOT, rel, 'conversation.json'), 'utf8'));
@@ -443,58 +440,133 @@ function orderedQueue(index) {
   return out;
 }
 
-function readSelected() {
-  const set = new Set();
-  if (!fs.existsSync(URLS)) return set;
-  for (const [i, raw] of fs.readFileSync(URLS, 'utf8').split('\n').entries()) {
-    const line = raw.replace(/#.*$/, '').trim();
-    if (!line) continue;
-    const m = line.match(UUID);
-    if (m) set.add(m[0].toLowerCase());
-    else log(`urls.txt: ignoring line ${i + 1} without a chat ID`);
-  }
-  return set;
+function selectedChatId(url) {
+  if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password ||
+      !['chatgpt.com', 'chat.openai.com'].includes(url.hostname)) return null;
+  const id = url.pathname.match(/^\/(?:g\/[^/]+\/)?c\/([^/]+)\/?$/)?.[1];
+  return isChatId(id) ? id.toLowerCase() : null;
 }
 
-// Where does this chat currently live on disk? ("dump/<name>" | "selected/<name>" | null)
+function readSelected() {
+  const selected = new Map();
+  if (!fs.existsSync(URLS)) return selected;
+  const ancestors = [];
+  for (const raw of fs.readFileSync(URLS, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const link = line.match(/^-\s+\[(.*)\]\((.+)\)$/);
+    if (!link) {
+      ancestors.length = 0;
+      const value = line.replace(/\s+#.*$/, '').trim();
+      const id = isChatId(value) ? value.toLowerCase() : selectedChatId(URL.parse(value));
+      if (id && !selected.has(id)) selected.set(id, []);
+      continue;
+    }
+
+    const indent = raw.match(/^[ \t]*/)[0].replace(/\t/g, '  ').length;
+    while (ancestors.length && ancestors.at(-1).indent >= indent) ancestors.pop();
+    const folders = ancestors.at(-1)?.folders || [];
+    const url = URL.parse(link[2]);
+    const id = selectedChatId(url);
+    if (id && !selected.has(id)) selected.set(id, folders);
+    if (id || (url?.protocol === 'moz-extension:' && url.pathname === '/sidebery/group.html')) {
+      const title = link[1].trim();
+      if (title) ancestors.push({ indent, folders: [...folders, title] });
+    }
+  }
+  return selected;
+}
+
+const folderSegment = /^folder-[\p{L}\p{N}-]+-[a-f0-9]{16}$/u;
+
+function chatParent(selected, id) {
+  const folders = selected.get(id);
+  if (!folders) return 'dump';
+  return ['selected', ...folders.map((title) => {
+    const hash = crypto.createHash('sha256').update(title).digest('hex').slice(0, 16);
+    const name = slug(title, 32).replace(/[\uD800-\uDBFF]$/, '') || 'untitled';
+    return `folder-${name}-${hash}`;
+  })].join('/');
+}
+
+function archiveDirectory(rel, create = false) {
+  let abs = ROOT;
+  for (const segment of rel.split('/')) {
+    abs = path.join(abs, segment);
+    const entry = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (entry?.isDirectory()) continue;
+    if (!create) return null;
+    if (entry) throw new Error('Archive path is blocked by a non-directory entry');
+    fs.mkdirSync(abs);
+  }
+  return abs;
+}
+
 function locate(state, id) {
   if (!isChatId(id)) return null;
-  const rec = state.chats[id];
-  if (typeof rec?.dir === 'string' && /^(dump|selected)\/[^/\\]+$/.test(rec.dir) &&
-      rec.dir.endsWith('_' + id) && fs.existsSync(path.join(ROOT, rec.dir))) return rec.dir;
-  for (const top of ['selected', 'dump']) {
-    const d = path.join(ROOT, top);
-    if (!fs.existsSync(d)) continue;
-    const hit = fs.readdirSync(d, { withFileTypes: true }).find((entry) => entry.isDirectory() && entry.name.endsWith('_' + id));
-    if (hit) return `${top}/${hit.name}`;
+  const dir = state.chats[id]?.dir;
+  const parts = typeof dir === 'string' ? dir.split('/') : [];
+  const [top] = parts;
+  if (parts.length >= 2 && (top === 'selected' || (top === 'dump' && parts.length === 2)) &&
+      parts.slice(1, -1).every((part) => folderSegment.test(part)) &&
+      /^[^/\\\x00-\x1f\x7f]+$/.test(parts.at(-1)) && parts.at(-1).endsWith('_' + id) &&
+      archiveDirectory(dir)) return dir;
+
+  const pending = ['dump', 'selected'];
+  while (pending.length) {
+    const parent = pending.pop();
+    const abs = archiveDirectory(parent);
+    if (!abs) continue;
+    for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.endsWith('_' + id)) return `${parent}/${entry.name}`;
+      if (parent !== 'dump' && folderSegment.test(entry.name)) pending.push(`${parent}/${entry.name}`);
+    }
   }
   return null;
 }
 
-// Make the filesystem match urls.txt: listed → selected/, everything else → dump/.
+function pruneFolders(parent) {
+  while (parent.startsWith('selected/')) {
+    try {
+      fs.rmdirSync(path.join(ROOT, parent));
+    } catch (e) {
+      if (['ENOTEMPTY', 'EEXIST'].includes(e.code)) break;
+      if (e.code !== 'ENOENT') throw e;
+    }
+    parent = path.posix.dirname(parent);
+  }
+}
+
 function reconcile(state, selected) {
-  fs.mkdirSync(DUMP, { recursive: true });
-  fs.mkdirSync(SEL, { recursive: true });
-  let moved = 0;
   for (const id of Object.keys(state.chats)) {
     const cur = locate(state, id);
     if (!cur) continue;
-    const want = selected.has(id) ? 'selected' : 'dump';
-    const [top, name] = cur.split('/');
-    if (top !== want) {
-      const dest = path.join(ROOT, want, name);
-      if (fs.existsSync(dest)) {
-        log(`!! cannot move ${cur}: ${want}/${name} already exists`);
+    const parent = chatParent(selected, id);
+    const want = `${parent}/${path.posix.basename(cur)}`;
+    const dest = path.join(ROOT, want);
+    const rootLink = archiveRootLink(want);
+    const previous = typeof state.chats[id].dir === 'string' ? state.chats[id].dir : cur;
+    if (cur !== want) {
+      archiveDirectory(parent, true);
+      if (fs.lstatSync(dest, { throwIfNoEntry: false })) {
+        log(`cannot move chat ${id}: destination already exists`);
         continue;
       }
       fs.renameSync(path.join(ROOT, cur), dest);
-      log(`moved ${cur} → ${want}/`);
-      moved++;
+      pruneFolders(path.posix.dirname(cur));
+      log(`moved chat ${id}`);
     }
-    state.chats[id].dir = `${want}/${name}`;
+    if (rootLink !== archiveRootLink(previous) || rootLink !== archiveRootLink(cur)) {
+      const conv = readLocalConversation(state, id, want);
+      if (conv) {
+        const view = buildView(id, conv, filesOnDisk(dest));
+        writeAtomic(path.join(dest, 'index.html'), pageHtml(view, { rootLink }));
+      }
+    }
+    state.chats[id].dir = want;
   }
   saveState(state);
-  return moved;
 }
 
 function acquireLock() {
@@ -1395,6 +1467,7 @@ details.blk>.inner .codeblock{margin:8px 0}
 .idx input[type=search]{width:100%;font:inherit;font-size:16px;padding:10px 14px;border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--fg)}
 .idx input[type=search]:focus{outline:2px solid var(--accent);border-color:transparent}
 .idx .row2{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center;font-size:13px;color:var(--muted)}
+.idx .folder-filter{max-width:100%}.idx #folder{max-width:100%}
 .fchip{font:inherit;font-size:13px;padding:2px 12px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer}
 .fchip.on{background:var(--accent);border-color:var(--accent);color:#fff}
 .idx select{font:inherit;font-size:13px;padding:3px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
@@ -1658,8 +1731,26 @@ const INDEX_JS = String.raw`(function () {
   function day(t) { return t ? new Date(t * 1000).toISOString().slice(0, 10) : ''; }
 
   C.forEach(function (c) { c._h = ((c.title || '') + ' \n ' + (c.text || '')).toLowerCase(); c._t = (c.title || '').toLowerCase(); });
-  var S = { q: '', scope: 'all', canvas: false, files: false, sort: 'updated', shown: 100 };
+  var S = { q: '', scope: 'all', folder: '', canvas: false, files: false, sort: 'updated', shown: 100 };
   var list = document.getElementById('list'), count = document.getElementById('count'), q = document.getElementById('q');
+  var folder = document.getElementById('folder');
+  if (folder) {
+    var folders = new Map();
+    C.forEach(function (c) {
+      var dirs = c.dir.split('/');
+      (c.folders || []).forEach(function (_, i) {
+        folders.set(dirs.slice(0, i + 2).join('/'), c.folders.slice(0, i + 1).join(' › '));
+      });
+    });
+    Array.from(folders).sort(function (a, b) { return a[1].localeCompare(b[1]); }).forEach(function (entry) {
+      var option = document.createElement('option');
+      option.value = entry[0];
+      option.textContent = entry[1];
+      folder.appendChild(option);
+    });
+    folder.parentElement.hidden = !folders.size;
+    folder.onchange = function () { S.folder = folder.value; S.shown = 100; render(); };
+  }
 
   function snippet(c, terms) {
     var low = (c.text || '').toLowerCase(), pos = -1, i;
@@ -1677,6 +1768,7 @@ const INDEX_JS = String.raw`(function () {
     var terms = S.q.toLowerCase().split(/\s+/).filter(Boolean);
     var rows = C.filter(function (c) {
       if (S.scope === 'sel' && !c.sel) return false;
+      if (S.folder && !c.dir.startsWith(S.folder + '/')) return false;
       if (S.canvas && !c.canvas) return false;
       if (S.files && !c.files) return false;
       for (var i = 0; i < terms.length; i++) if (c._h.indexOf(terms[i]) < 0) return false;
@@ -1690,7 +1782,8 @@ const INDEX_JS = String.raw`(function () {
     count.textContent = rows.length + ' of ' + C.length + ' chats';
     var out = rows.slice(0, S.shown).map(function (c) {
       var href = c.dir.split('/').map(encodeURIComponent).join('/') + '/index.html';
-      var badges = (c.sel ? '<span class="star">★ selected</span> · ' : '') + esc(day(c.updated)) + (c.model ? ' · ' + esc(c.model) : '') + (c.canvas ? ' · 📄 ' + esc(c.canvas) + ' canvas' : '') + (c.files ? ' · 📎 ' + esc(c.files) : '') + ' · ' + esc(c.turns || 0) + ' turns';
+      var location = c.folders && c.folders.length ? c.folders.join(' › ') : 'selected';
+      var badges = (c.sel ? '<span class="star">★ ' + esc(location) + '</span> · ' : '') + esc(day(c.updated)) + (c.model ? ' · ' + esc(c.model) : '') + (c.canvas ? ' · 📄 ' + esc(c.canvas) + ' canvas' : '') + (c.files ? ' · 📎 ' + esc(c.files) : '') + ' · ' + esc(c.turns || 0) + ' turns';
       return '<a class="item" href="' + href + '"><div class="t">' + esc(c.title || 'Untitled') + '</div><div class="m">' + badges + '</div><div class="p">' + snippet(c, terms) + '</div></a>';
     }).join('');
     if (rows.length > S.shown) out += '<button class="fchip" id="more">Show ' + Math.min(200, rows.length - S.shown) + ' more</button>';
@@ -1769,10 +1862,11 @@ function setupViewer() {
 }
 
 const MIME_BY_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml' };
+const archiveRootLink = (chatDir) => '../'.repeat(chatDir.split('/').length);
 
 // One chat → one HTML page. inline=false: references shared assets in ROOT/.viewer. inline=true: fully self-contained.
-function pageHtml(view, { inline = false, chatDir = null } = {}) {
-  const P = '../../.viewer/';
+function pageHtml(view, { inline = false, chatDir = null, rootLink = '../../' } = {}) {
+  const P = rootLink + '.viewer/';
   const V = P + VENDOR_DIR + '/';
   let data = jsonForScript(view);
   if (inline && chatDir) {
@@ -1800,7 +1894,7 @@ function pageHtml(view, { inline = false, chatDir = null } = {}) {
     head = `<link rel="stylesheet" href="${V}katex/katex.min.css"><link id="hljs-light" rel="stylesheet" href="${V}hljs-github.min.css"><link id="hljs-dark" rel="stylesheet" href="${V}hljs-github-dark.min.css"><link rel="stylesheet" href="${P}app.css">`;
     tail = scripts.map((s) => `<script src="${V}${s}"></script>`).join('\n') + `<script src="${P}app.js"></script>`;
   }
-  const nav = inline ? '' : '<a class="tbtn" href="../../index.html">☰ All chats</a>';
+  const nav = inline ? '' : `<a class="tbtn" href="${rootLink}index.html">☰ All chats</a>`;
   const dl = inline ? '' : '<a class="tbtn" href="conversation.md">.md</a><a class="tbtn" href="conversation.json">.json</a>';
   const sub = [DAY(view.created), view.model].filter(Boolean).join(' · ');
   return `<!doctype html>
@@ -1820,6 +1914,7 @@ ${PRIVACY_META}<link rel="stylesheet" href=".viewer/app.css"></head><body>
 <div class="idx"><div style="display:flex;justify-content:space-between;align-items:center"><h1>ChatGPT archive</h1><button class="tbtn" id="theme">Theme</button></div>
 <div class="controls"><input id="q" type="search" placeholder="Search titles and full text…  ( / to focus )" autofocus>
 <div class="row2"><button class="fchip" id="f-sel">★ Selected</button><button class="fchip" id="f-canvas">📄 Has canvas</button><button class="fchip" id="f-files">📎 Has files</button>
+<label class="folder-filter" hidden>Folder <select id="folder"><option value="">All folders</option></select></label>
 <span style="margin-left:auto">Sort <select id="sort"><option value="updated">Last updated</option><option value="created">Created</option><option value="title">Title</option></select></span><span id="count"></span></div></div>
 <div id="list"></div></div>
 <script src=".viewer/index-data.js"></script><script src=".viewer/index.js"></script>
@@ -1828,10 +1923,10 @@ ${PRIVACY_META}<link rel="stylesheet" href=".viewer/app.css"></head><body>
 
 // ───────────────────────── rendering a chat folder ─────────────────────────
 
-function renderChat(id, conv, absDir, files) {
+function renderChat(id, conv, absDir, files, rootLink) {
   const view = buildView(id, conv, files);
   writeAtomic(path.join(absDir, 'conversation.md'), viewToMarkdown(view));
-  writeAtomic(path.join(absDir, 'index.html'), pageHtml(view));
+  writeAtomic(path.join(absDir, 'index.html'), pageHtml(view, { rootLink }));
 
   const cdir = path.join(absDir, 'canvas');
   fs.rmSync(cdir, { recursive: true, force: true });
@@ -1868,7 +1963,7 @@ function rebuildAll(state) {
       continue;
     }
     try {
-      renderChat(id, conv, abs, filesOnDisk(abs));
+      renderChat(id, conv, abs, filesOnDisk(abs), archiveRootLink(rel));
       n++;
     } catch (e) {
       failed++;
@@ -1886,13 +1981,14 @@ function prepareViewer(state, force = false) {
   return force || state.viewVersion !== VIEW_VERSION ? rebuildAll(state) : 0;
 }
 
-function writeIndex(state) {
+function writeIndex(state, selected) {
   const rows = [];
   for (const id of Object.keys(state.chats)) {
     const dir = locate(state, id);
     if (!dir) continue;
     try {
-      rows.push({ ...JSON.parse(fs.readFileSync(path.join(ROOT, dir, 'meta.json'), 'utf8')), dir, sel: dir.startsWith('selected/') ? 1 : 0 });
+      const folders = path.posix.dirname(dir) === chatParent(selected, id) ? selected.get(id) : undefined;
+      rows.push({ ...JSON.parse(fs.readFileSync(path.join(ROOT, dir, 'meta.json'), 'utf8')), dir, sel: dir.startsWith('selected/') ? 1 : 0, folders });
     } catch {}
   }
   rows.sort((a, b) => (b.updated || 0) - (a.updated || 0));
@@ -1905,13 +2001,17 @@ function writeIndex(state) {
 async function saveChat(id, conv, updateTime, state, selected) {
   const created = typeof conv.create_time === 'number' ? new Date(conv.create_time * 1000) : new Date(conv.create_time || Date.now());
   const name = `${created.toISOString().slice(0, 10)}_${slug(conv.title)}_${id}`;
-  const top = selected.has(id) ? 'selected' : 'dump';
-  const want = `${top}/${name}`;
+  const parent = chatParent(selected, id);
+  const want = `${parent}/${name}`;
   const cur = locate(state, id);
-  fs.mkdirSync(path.join(ROOT, top), { recursive: true });
-  if (cur && cur !== want) fs.renameSync(path.join(ROOT, cur), path.join(ROOT, want)); // moved list / renamed title
-  const dir = path.join(ROOT, want);
-  fs.mkdirSync(dir, { recursive: true });
+  if (cur && cur !== want) {
+    archiveDirectory(parent, true);
+    const dest = path.join(ROOT, want);
+    if (fs.lstatSync(dest, { throwIfNoEntry: false })) throw new Error('Chat destination already exists');
+    fs.renameSync(path.join(ROOT, cur), dest);
+    if (path.posix.dirname(cur) !== parent) pruneFolders(path.posix.dirname(cur));
+  }
+  const dir = archiveDirectory(want, true);
 
   writeAtomic(path.join(dir, 'conversation.json'), JSON.stringify(conv, null, 1));
 
@@ -1934,7 +2034,7 @@ async function saveChat(id, conv, updateTime, state, selected) {
       }
     }
   }
-  renderChat(id, conv, dir, filesOnDisk(dir));
+  renderChat(id, conv, dir, filesOnDisk(dir), archiveRootLink(want));
   state.chats[id] = { title: conv.title || '', update: updateTime, dir: want };
   saveState(state);
   return { dir: want, pendingFiles };
@@ -1986,7 +2086,7 @@ function processListing(index, state, listing, selected) {
       bump('unchangedSkipped');
     }
   }
-  for (const id of selected) {
+  for (const id of selected.keys()) {
     if (listing.items.has(id) || index.items[id]) continue;
     index.items[id] = {
       id, title: '', update: 0, lastCrawledAt: null, lastAttemptAt: null,
@@ -2232,7 +2332,7 @@ function prepareArchive(root) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   for (const dir of ['dump', 'selected']) fs.mkdirSync(path.join(root, dir), { recursive: true });
   try {
-    fs.writeFileSync(path.join(root, 'urls.txt'), '# One chat URL per line. Listed chats live in selected/, everything else in dump/.\n', { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(path.join(root, 'urls.txt'), '# One chat URL per line or a Sidebery Markdown tab tree. Listed chats live in selected/.\n', { flag: 'wx', mode: 0o600 });
   } catch (e) {
     if (e.code !== 'EEXIST') throw e;
   }
@@ -2316,7 +2416,7 @@ async function sync() {
     let selected = readSelected();
     const rebuildFailures = prepareViewer(state, cmd === 'rebuild');
     reconcile(state, selected); // local moves first: works offline / with an expired token
-    writeIndex(state);
+    writeIndex(state, selected);
     if (cmd === 'reconcile' || cmd === 'rebuild') {
       if (indexChanged) saveIndex(index);
       activeIndex = null;
@@ -2370,8 +2470,9 @@ async function sync() {
         await processQueueEntry(index, state, selected, entry, listing);
       }
 
-      reconcile(state, readSelected());
-      writeIndex(state);
+      selected = readSelected();
+      reconcile(state, selected);
+      writeIndex(state, selected);
       const blocking = hasBlockingWork(index, listing, cutoff);
       if (listing.complete && !blocking) {
         const old = index.watermark;

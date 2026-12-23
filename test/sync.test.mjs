@@ -251,6 +251,77 @@ function chatDirs(archive) {
   return out;
 }
 
+test('Sidebery folders organize existing and newly selected chats without duplicate fetches or copies', async (t) => {
+  const fixture = new Fixture();
+  await fixture.start();
+  t.after(() => fixture.stop());
+  const { archive, home } = tempDirs(t);
+  const parent = '00000000-0000-4000-8000-000000000001';
+  const child = '00000000-0000-4000-8000-000000000002';
+  const flat = '00000000-0000-4000-8000-000000000003';
+  const ignored = '00000000-0000-4000-8000-000000000004';
+  const file = 'file-test-note';
+  fixture.add(addAttachment(makeConversation(parent, 'Parent'), file));
+  fixture.add(makeConversation(flat, 'Flat'));
+  fixture.attachments.set(file, { body: 'Archived note' });
+  fs.mkdirSync(archive);
+  const urls = path.join(archive, 'urls.txt');
+  fs.writeFileSync(urls, `https://chatgpt.com/c/${parent}\n${flat} # keep selected\n`);
+
+  const initial = await runCli(archive, home, fixture.base);
+  assert.equal(initial.code, 0, initial.stdout + initial.stderr);
+  const statePath = path.join(archive, '.meta', 'state.json');
+  const originalDir = JSON.parse(fs.readFileSync(statePath, 'utf8')).chats[parent].dir;
+  assert.equal(path.posix.dirname(originalDir), 'selected');
+
+  const group = 'moz-extension://example/sidebery/group.html';
+  const tree = [
+    `- [../<Research>](${group})`,
+    `  - [[Notes] Parent](https://chatgpt.com/c/${parent}#message)`,
+    `    - [External tab](https://example.com/c/${ignored})`,
+    `      - [Child](https://chatgpt.com/g/g-example/c/${child}?view=1)`,
+    `  - [ChatGPT share](https://chatgpt.com/share/${ignored})`,
+    `- [Duplicate group](${group})`,
+    `  - [Child again](https://chat.openai.com/c/${child}/)`,
+    `  - [Lookalike host](https://chatgpt.com.example.com/c/${ignored})`,
+    `https://chatgpt.com/c/${flat}`,
+  ];
+  fixture.add(makeConversation(child, 'Child'));
+  fixture.hidden.add(child);
+  fs.writeFileSync(urls, '\uFEFF' + tree.join('\r\n') + '\r\n');
+
+  const synced = await runCli(archive, home, fixture.base);
+  assert.equal(synced.code, 0, synced.stdout + synced.stderr);
+  assert.deepEqual(fixture.conversationRequests.toSorted(), [parent, child, flat]);
+  const indexData = fs.readFileSync(path.join(archive, '.viewer', 'index-data.js'), 'utf8');
+  const rows = JSON.parse(indexData.slice('window.__CHATS='.length, -2));
+  assert.equal(rows.length, 3);
+  const parentRow = rows.find((row) => row.id === parent);
+  const childRow = rows.find((row) => row.id === child);
+  assert.deepEqual(parentRow.folders, ['../<Research>']);
+  assert.deepEqual(childRow.folders, ['../<Research>', '[Notes] Parent']);
+  assert.ok(childRow.dir.startsWith(path.posix.dirname(parentRow.dir) + '/'));
+  assert.ok(!fs.existsSync(path.join(archive, originalDir)));
+  assert.equal(fs.readdirSync(path.join(archive, parentRow.dir, 'files')).length, 1);
+  assert.match(fs.readFileSync(path.join(archive, childRow.dir, 'index.html'), 'utf8'), /href="(?:\.\.\/){4}index\.html"/);
+  assert.match(fs.readFileSync(path.join(archive, childRow.dir, 'index.html'), 'utf8'), /src="(?:\.\.\/){4}\.viewer\/app\.js"/);
+
+  fs.writeFileSync(urls, `- [Reorganized](${group})\n  - [Child](https://chatgpt.com/c/${child})\n`);
+  const movedParent = path.join('dump', path.basename(parentRow.dir));
+  fs.renameSync(path.join(archive, parentRow.dir), path.join(archive, movedParent));
+  const reconciled = await runCli(archive, home, fixture.base, ['reconcile']);
+  assert.equal(reconciled.code, 0, reconciled.stdout + reconciled.stderr);
+  assert.deepEqual(fixture.conversationRequests.toSorted(), [parent, child, flat]);
+  const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(state.chats[parent].dir, movedParent);
+  assert.match(fs.readFileSync(path.join(archive, movedParent, 'index.html'), 'utf8'), /href="(?:\.\.\/){2}index\.html"/);
+  assert.equal(path.posix.dirname(state.chats[flat].dir), 'dump');
+  assert.ok(!fs.existsSync(path.join(archive, path.posix.dirname(parentRow.dir))));
+  assert.match(fs.readFileSync(path.join(archive, state.chats[child].dir, 'index.html'), 'utf8'), /href="(?:\.\.\/){3}index\.html"/);
+  const conversations = fs.readdirSync(archive, { recursive: true }).filter((name) => name.endsWith('/conversation.json'));
+  assert.equal(conversations.length, 3);
+});
+
 test('expired session and security challenge pause crawling and resume without refetching synced chats', async (t) => {
   const fixture = new Fixture();
   await fixture.start();
