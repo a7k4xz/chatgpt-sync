@@ -224,7 +224,7 @@ function freshIndex() {
     discrepancies: [],
     metrics: {
       requests: 0, listPages: 0, contentFetches: 0, newDiscovered: 0, updatedDetected: 0, unchangedSkipped: 0,
-      synced: 0, failed: 0, partial: 0, discrepancies: 0, sessionFailures: 0, rateLimited: 0,
+      synced: 0, failed: 0, partial: 0, discrepancies: 0, sessionFailures: 0, rateLimited: 0, unexpectedMarkup: 0,
       integrityChecks: 0, reconcileChecks: 0, runs: 0, lastRun: null,
     },
   };
@@ -676,6 +676,7 @@ function configureProxy() {
 
 class PauseError extends Error {}
 class RateLimitError extends PauseError {}
+class UnexpectedMarkupError extends Error {}
 
 let syncHeaders;
 let lastReq = 0;
@@ -731,6 +732,7 @@ async function request(url, { auth = true } = {}) {
   // Keep the session token and workspace header on the configured API origin.
   // Signed attachment URLs are fetched separately without either header.
   let redirects = 0;
+  let retriedMarkup = false;
   for (let attempt = 0; attempt < 6; attempt++) {
     const localTest = target.origin === api.origin && ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname);
     if ((target.protocol !== 'https:' && !(target.protocol === 'http:' && localTest)) ||
@@ -768,14 +770,21 @@ async function request(url, { auth = true } = {}) {
     }
     if (res.ok) {
       if (auth) {
-        const ct = res.headers.get('content-type') || '';
-        if (/text\/(?:html|xml)/i.test(ct)) {
+        const type = res.headers.get('content-type') || '';
+        if (/text\/(?:html|xml)/i.test(type)) {
           const body = (await res.text().catch(() => '')).slice(0, 2000);
-          bump('sessionFailures');
           if (/just a moment|cloudflare|cf-chl|challenge|sign in|log in/i.test(body)) {
+            bump('sessionFailures');
             throw new AuthError('security challenge or signed-out response from the service — crawling paused; refresh the session token');
           }
-          throw new AuthError('unexpected HTML response from the API — session may have expired');
+          if (retriedMarkup || attempt === 5) {
+            bump('unexpectedMarkup');
+            throw new UnexpectedMarkupError('Unexpected HTML or XML response from the ChatGPT API');
+          }
+          retriedMarkup = true;
+          log('Unexpected HTML or XML response from the ChatGPT API; retrying');
+          await sleep(effectiveThrottle() > 0 ? 5000 : 25);
+          continue;
         }
       }
       noteSuccess();
@@ -844,7 +853,15 @@ async function listConversations(index, { cutoff, scanAll }) {
     let offset = 0;
     let noNewStreak = 0;
     for (;;) {
-      const res = await request(`${API_BASE}/backend-api/conversations?offset=${offset}&limit=${LIST_PAGE_SIZE}&order=updated&is_archived=${archived}`);
+      let res;
+      try {
+        res = await request(`${API_BASE}/backend-api/conversations?offset=${offset}&limit=${LIST_PAGE_SIZE}&order=updated&is_archived=${archived}`);
+      } catch (e) {
+        if (!(e instanceof UnexpectedMarkupError)) throw e;
+        complete = false;
+        log(`listing incomplete at offset ${offset} (archived=${archived}); continuing with available chats`);
+        break;
+      }
       if (!res) throw new Error('ChatGPT conversation list endpoint returned HTTP 404');
       const j = await responseJson(res);
       const items = j?.items;
@@ -2449,7 +2466,7 @@ async function sync() {
       const listing = await listConversations(index, { cutoff, scanAll });
       selected = readSelected(); // re-read: user may have edited while we listed
       log(`listed ${listing.items.size} chat(s) in ${listing.pages} page(s)`);
-      if (index.reconcile.active) {
+      if (listing.complete && index.reconcile.active) {
         for (const [id, item] of Object.entries(index.items)) {
           if (item.status === 'synced' && !listing.items.has(id)) {
             recordDiscrepancy(index, 'missing_from_listing', id, 'local conversation is not present in the current listing');
@@ -2483,7 +2500,7 @@ async function sync() {
         log(`watermark held at ${index.watermark ? iso(index.watermark) : 'none'}: ${!listing.complete ? 'listing incomplete' : 'pending work remains'} (${pending} pending)`);
         if (!listing.complete) recordDiscrepancy(index, 'listing_incomplete', null, 'list scan did not finish cleanly');
       }
-      finalizeReconcile(index);
+      if (listing.complete) finalizeReconcile(index);
 
       const failedItems = Object.values(index.items).filter((i) => i.status === 'failed').length;
       const partialItems = Object.values(index.items).filter((i) => i.status === 'partial').length;
@@ -2493,8 +2510,11 @@ async function sync() {
         pending: index.queue.length, failedItems, partialItems,
       };
       saveIndex(index);
-      fs.rmSync(NEEDS_TOKEN, { force: true });
+      if (listing.complete) fs.rmSync(NEEDS_TOKEN, { force: true });
       log(`done: ${runStats.synced || 0} synced, ${runStats.unchangedSkipped || 0} unchanged checked/skipped, ${runStats.failed || 0} failed, ${runStats.partial || 0} partial, ${index.queue.length} pending; ${Object.keys(index.items).length} indexed; watermark ${index.watermark ? iso(index.watermark) : 'none'}; recrawl ${Math.round(index.window.lookbackSeconds / 3600)}h (${index.window.reason})`);
+      if (runStats.unexpectedMarkup) {
+        log(`WARNING: ${runStats.unexpectedMarkup} API request(s) still returned HTML or XML. Unfinished work remains queued and incomplete listings will be rescanned.`);
+      }
       return runStats.failed || runStats.partial || rebuildFailures || !listing.complete ? 1 : 0;
     } catch (e) {
       index.metrics.lastRun = {

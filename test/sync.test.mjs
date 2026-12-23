@@ -376,13 +376,88 @@ test('expired session and security challenge pause crawling and resume without r
   assert.equal(index.items[d].status, 'pending');
   assert.ok(index.watermark >= watermark);
 
+  fixture.faults.set(d, { status: 200, body: '<title>Just a moment...</title>', headers: { 'content-type': 'text/html' } });
+  const htmlChallenge = await runCli(archive, home, fixture.base);
+  assert.equal(htmlChallenge.code, 2, htmlChallenge.stdout + htmlChallenge.stderr);
+  assert.match(htmlChallenge.stdout, /security challenge/i);
+  assert.doesNotMatch(htmlChallenge.stdout, /retrying/);
+
   fixture.faults.delete(d);
   const final = await runCli(archive, home, fixture.base);
   assert.equal(final.code, 0, final.stdout + final.stderr);
   index = readIndex(archive);
   assert.equal(index.items[d].status, 'synced');
   assert.equal(index.queue.length, 0);
-  assert.equal(index.metrics.sessionFailures, 2);
+  assert.equal(index.metrics.sessionFailures, 3);
+});
+
+test('unexpected HTML is retried once and persistent failures are queued while other chats sync', async (t) => {
+  const fixture = new Fixture();
+  await fixture.start();
+  t.after(() => fixture.stop());
+  const { archive, home } = tempDirs(t);
+  const transient = '00000000-0000-4000-8000-000000000051';
+  const persistent = '00000000-0000-4000-8000-000000000052';
+  const html = { status: 200, body: '<title>Temporary error</title>', headers: { 'content-type': 'text/html; charset=UTF-8' } };
+  fixture.add(makeConversation(transient, 'Transient response'));
+  fixture.add(makeConversation(persistent, 'Persistent response'));
+  fixture.faultQueues.set(transient, [html]);
+  fixture.faults.set(persistent, html);
+
+  const first = await runCli(archive, home, fixture.base);
+  assert.equal(first.code, 1, first.stdout + first.stderr);
+  assert.match(first.stdout, /done:[^\n]*\n[^\n]*WARNING: 1 API request\(s\) still returned HTML or XML/);
+  assert.doesNotMatch(first.stdout, /AUTH:|set-token|Temporary error/);
+  assert.ok(!fs.existsSync(path.join(archive, '.meta', 'NEEDS_TOKEN')));
+  const index = readIndex(archive);
+  assert.equal(index.metrics.sessionFailures, 0);
+  assert.equal(index.metrics.lastRun.unexpectedMarkup, 1);
+  assert.equal(index.items[transient].status, 'synced');
+  assert.equal(index.items[persistent].status, 'failed');
+  assert.deepEqual(index.queue.map((entry) => entry.id), [persistent]);
+  assert.equal(index.watermark, 0);
+  assert.deepEqual(fixture.conversationRequests.toSorted(), [transient, transient, persistent, persistent]);
+
+  fixture.faults.delete(persistent);
+  const resumed = await runCli(archive, home, fixture.base);
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  assert.deepEqual(readIndex(archive).queue, []);
+  assert.deepEqual(fixture.conversationRequests.toSorted(), [transient, transient, persistent, persistent, persistent]);
+});
+
+test('an unexpected listing response preserves available pages and holds the watermark', async (t) => {
+  const fixture = new Fixture();
+  await fixture.start();
+  t.after(() => fixture.stop());
+  const { archive, home } = tempDirs(t);
+  const active = '00000000-0000-4000-8000-000000000053';
+  const archived = '00000000-0000-4000-8000-000000000054';
+  fixture.add(makeConversation(active, 'Active chat'));
+  fixture.add(makeConversation(archived, 'Archived chat'), { archived: true });
+  let failedPages = 0;
+  fixture.listOverride = (_req, res, url) => {
+    const isArchived = url.searchParams.get('is_archived') === 'true';
+    const offset = Number(url.searchParams.get('offset'));
+    if (!isArchived && offset > 0) {
+      failedPages++;
+      sendJson(res, 200, '<title>Temporary error</title>', { 'content-type': 'text/html' });
+      return;
+    }
+    sendJson(res, 200, { items: fixture.listItems(isArchived).slice(offset) });
+  };
+
+  const first = await runCli(archive, home, fixture.base);
+  assert.equal(first.code, 1, first.stdout + first.stderr);
+  assert.equal(failedPages, 2);
+  assert.match(first.stdout, /WARNING: 1 API request/);
+  assert.equal(readIndex(archive).watermark, 0);
+  assert.deepEqual(fixture.conversationRequests.toSorted(), [active, archived]);
+
+  fixture.listOverride = null;
+  const resumed = await runCli(archive, home, fixture.base);
+  assert.equal(resumed.code, 0, resumed.stdout + resumed.stderr);
+  assert.ok(readIndex(archive).watermark > 0);
+  assert.deepEqual(fixture.conversationRequests.toSorted(), [active, archived]);
 });
 
 test('interrupted crawl leaves durable progress and resumes without duplicates or refetching completed chats', async (t) => {
@@ -485,7 +560,8 @@ test('inconsistent timestamps trigger verification and expand the adaptive lookb
   const { archive, home } = tempDirs(t);
   const oldId = '00000000-0000-4000-8000-000000000031';
   const recentId = '00000000-0000-4000-8000-000000000032';
-  fixture.add(makeConversation(oldId, 'Quiet old chat', { created: NOW() - 30 * 86400, updated: NOW() - 10 * 86400 }));
+  const oldTimes = { created: NOW() - 30 * 86400, updated: NOW() - 10 * 86400 };
+  fixture.add(makeConversation(oldId, 'Quiet old chat', oldTimes));
   fixture.add(makeConversation(recentId, 'Recent chat', { created: NOW() - 86400, updated: NOW() - 3600 }));
 
   const initial = await runCli(archive, home, fixture.base, [], { CHATGPT_LOOKBACK_HOURS: '72' });
@@ -496,8 +572,7 @@ test('inconsistent timestamps trigger verification and expand the adaptive lookb
 
   // Content changes while listing metadata keeps the old timestamp.
   fixture.update(makeConversation(oldId, 'Quiet old chat', {
-    created: NOW() - 30 * 86400,
-    updated: NOW() - 10 * 86400,
+    ...oldTimes,
     messages: [
       { role: 'user', text: 'Hello from Quiet old chat' },
       { role: 'assistant', text: 'Edited answer despite stale metadata' },
